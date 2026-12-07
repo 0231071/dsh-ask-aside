@@ -154,3 +154,65 @@ F1/F2/F3 已修，功能未改；版本号提到 `1.1.1`，已装进本机 `desk
 
 未修（按设计保留，见 F4/F5/F6）：跨插件 UI 干预、`composeFirstMessage` 的措辞、README「不联网」的表述、`preview-panel.cjs` 的本机路径。
 
+---
+
+## 七、旁支越权事件（2026-12-04）与 1.1.2 处置
+
+**现象**：在长任务主会话里划词提问，面板答完并让用户选了一个 A/B 判据口径；用户选完后，旁支开始翻 `.tmp/t030/r173/audit/`、读审计报告，准备继续跑主线任务（被用户 100 秒内中断）。
+
+**证据**（`~/.dsh/sessions/<workspace>/session-ad55e476…`）：
+- 旁支 `isSeeded: true`，第 8101 条 `session/end-seed {"inherited":true}`：继承了主会话 **8101 条事件**，自己只有 49 条。
+- 继承的两次 `compaction/summary` 里写着：**standing authorization**「我授权你按照任务清单和你建议的顺序一轮一轮直接往下做不用停下来」、**Active goal `goal-57334343…`: 12 auto-continuation rounds**、**Open user-decision item: integer-minute rounding**。
+- 用户 09:01:04 的回答正是那个 open decision（`{"id":"rounding-caliber","selected":["A 保持严格…"]}`）；随后旁支 `list_agents` → 列审计目录 → grep → read。
+- 旁支 system prompt（7460 字符）**不含** goal 段；DSH 在 `agent/created` 时把 goal 置为 disarmed，所以这不是 goal 引擎自动续轮，而是**模型被继承的授权与待办推着走**。
+- 旁支带着 `danger-full-access` + `approval: never`（seed 里的 `permission/preset` / `sandbox/mode` / `approval/policy`）。
+
+**1.1.2 的三条硬护栏**（都不依赖提示词）：
+
+| 护栏 | 机制 | 为什么是硬的 |
+| --- | --- | --- |
+| 只读 | fork 后立刻 `permissionPresets.set(session,'read-only')` → 写 `sandbox/mode: read-only` + `approval: ask` | 执行器（bash/pwsh/fs）**每次调用**按会话解析沙箱模式，写盘直接被拒，与模型意愿无关 |
+| 停目标 | `goals.get(agent)` 若 `active` 则 `goals.pause(agent,{id,revision})` | 持久 phase 变 paused；自动续轮的唯一来源被关掉，`revision` 校验防止误停别的会话 |
+| 不可见/不复活 | 创建后 `workspace.detachSession` 移出分组；面板卸载 30 秒后 `workspaceRegistry.archiveSession(id,{stopActivity:true})` | 归档集是所有分组界面的可见性来源，且 `agent/pre-step` 读它——归档后**任何唤醒都进不来** |
+
+失败即降级：harden 返回 `readOnly !== true` 时，客户端立刻 retire 这个 fork 并退化成「只看引文」，绝不带着全权限继续。
+
+**实测**（运行中的 DSH 0.2.2-rc.5，55934/57541 实例）：
+
+```
+POST /side {action:harden} → {"ok":true,"live":true,"readOnly":true,"goal":"paused","detached":true}
+session 日志尾部新增：permission/preset:read-only → sandbox/mode:read-only → approval/policy:ask
+POST /side {action:retire} → {"archived":true,"mapCleared":true}
+workspace.json: archivedSessionIds 含该 id；tables.workspaces.*.sessionIds 不再含该 id
+```
+
+**残留风险**（如实记录）：只读只挡写与执行副作用，挡不住「只读式游荡」——模型仍可在同一轮里读文件、跑只读命令、消耗 token。真正的「只跑一轮」需要 DSH 在 fork 层提供只读/无工具的子会话语义（`session.fork` 目前只能整份复制事件日志，连 preset 都跟随源会话）。
+
+## 八、2026-12-04 23:02 交付事故：答了，但面板没显示（1.1.3）
+
+**现象**：用户在侧栏提问「坑表三线 … 这个是啥」，面板一直「等待」，四分钟后关掉面板，始终没有答复。
+
+**证据**（`<workspace>/session-b5faa7f7…`，父会话 `session-f3bcf1ff…`）：
+
+| seq | 时刻 | 事件 |
+| --- | --- | --- |
+| 4036 | 23:02:38 | `session/end-seed`（继承 4036 条，fork 正常） |
+| 4037-4039 | 23:02:38 | `permission/preset: read-only` / `sandbox/mode: read-only` / `approval/policy: ask`（1.1.2 护栏全部生效） |
+| 4042 | 23:02:38 | `turn/start turn 8` |
+| 4050 | 23:02:58 | `assistant/message`，**671 字完整答复** |
+| 4052 | 23:02:58 | `turn/end {kind:'completed'}` |
+| — | 23:07:39 | 面板关闭 30 秒后 `retire`：归档 + 出组 + 清映射 |
+
+即：模型答完、宿主写盘都正常，**唯一失败的是客户端事件流**（`ctx.remote.session.follow`）——旧代码把异常只 `console.warn` 到浏览器控制台，用户侧就是无限转圈。
+
+**1.1.3 的处置**：
+
+- 事件流打开 3.5 秒无快照 → 自动重连一次；仍失败则把原因显示在面板上（不再静默）。
+- `open` / `snapshot` / `event` / `retry` / `failed` / `detach` 各写一行到 `~/.dsh/dsh-ask-aside-trace.jsonl`，
+  这次事故就是「宿主能查、客户端查不到」才会拖到用户先发现。
+- `harden` 不再在 fork 后立刻摘分组（1.1.2 相对 1.1.1 唯一改变会话所处环境的一步，是本次「接不上」的第一嫌疑），
+  改为第一轮 `turn/end` 之后由客户端调 `action:'detach'`；面板关闭仍然 `retire`（归档 + 出组 + 清映射）。
+
+**未定论**：`follow` 失败的确切原因还没拿到（浏览器控制台不落盘）。1.1.3 上线后若复现，`trace.jsonl` 会给出
+错误码/超时类型，届时再针对性修复；在那之前**不宣称已修好根因**，只宣称「不再静默 + 有证据 + 去掉了头号嫌疑」。
+

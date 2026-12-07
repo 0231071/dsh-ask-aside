@@ -192,6 +192,34 @@ function ev(type, seq, data) { return { type, seq, data } }
 
 {
   const view = test.emptyView()
+  view.endSeedSeq = 10
+  // 真实形状（DSH 0.2.2-rc.5）：正文在 data.message.content，不是 data.content。
+  // 这一条就是「答案流式显示、turn/end 一清 live 就整块消失」的根因回归锁。
+  const changed = test.foldSessionEvent(view, ev('assistant/message', 12, {
+    turn: 200, step: 1,
+    message: { role: 'assistant', content: [{ type: 'reasoning', text: '思考' }, { type: 'text', text: '真正的答复' }] },
+    usage: {}, stream: []
+  }))
+  assert.strictEqual(changed, true)
+  assert.strictEqual(view.rows.length, 1)
+  assert.strictEqual(view.rows[0].role, 'assistant')
+  assert.strictEqual(view.rows[0].text, '真正的答复')
+}
+
+{
+  const view = test.emptyView()
+  view.endSeedSeq = 10
+  // 形状再变一次也不丢：从同一条记录的 stream 里兜底取字。
+  test.foldSessionEvent(view, ev('assistant/message', 12, {
+    message: { role: 'assistant', content: [] },
+    stream: [{ type: 'chunk', chunk: { type: 'text-delta', text: '来自 stream 的答复' } }]
+  }))
+  assert.strictEqual(view.rows.length, 1)
+  assert.strictEqual(view.rows[0].text, '来自 stream 的答复')
+}
+
+{
+  const view = test.emptyView()
   view.live = { text: '正在打字' }
   assert.strictEqual(test.foldSessionEvent(view, ev('turn/end', 9, {})), true)
   assert.strictEqual(view.live, null)

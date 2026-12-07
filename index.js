@@ -16,6 +16,12 @@
  *                                         按会话过滤并丢掉过期数据。面板顶部的进度条带用它；
  *                                         装了 dsh-progress-widget 时客户端优先读那个插件的
  *                                         /dsh-progress/status（字段更全，含自动阶段），这条只是兜底。
+ *   POST /dsh-ask-aside/api/side          旁支护栏 { sessionId, action: 'harden' | 'detach' | 'retire' | 'trace' | 'remember' }
+ *                                         harden：只读沙箱 + 暂停继承来的 goal；
+ *                                         detach：把它移出工作区分组（客户端目前不自动调，留给需要时用）；
+ *                                         retire：归档（任何唤醒都进不来）+ 移出分组 + 清映射。见 hardenSide/retireSide。
+ *                                         trace：客户端写一行事件流诊断（~/.dsh/dsh-ask-aside-trace.jsonl）；
+ *                                         remember：把最近一次问答落成 Markdown（~/.dsh/dsh-ask-aside-last-answer.md）。
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -102,6 +108,114 @@ function writeMap(map) {
   const temp = `${file}.${process.pid}.tmp`
   writeFileSync(temp, JSON.stringify(map, null, 2), 'utf8')
   renameSync(temp, file)
+}
+
+/* ------------------------------------------------------------------ */
+/* 侧线诊断（客户端把事件流的开/快照/出错写一行到宿主，便于事后定位）  */
+/* ------------------------------------------------------------------ */
+
+const TRACE_MAX_BYTES = 256 * 1024
+const TRACE_MAX_FIELD = 400
+
+function traceFile() {
+  return join(stateDir(), 'dsh-ask-aside-trace.jsonl')
+}
+
+/** 只收标量/短字符串：诊断文件不该成为任意内容的落盘通道。 */
+function traceField(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string') return value.length > TRACE_MAX_FIELD ? `${value.slice(0, TRACE_MAX_FIELD)}…` : value
+  return null
+}
+
+function appendTrace(sessionId, kind, detail) {
+  const file = traceFile()
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    try {
+      if (readFileSync(file).length > TRACE_MAX_BYTES) renameSync(file, `${file}.1`)
+    } catch {
+      // 文件还不存在：第一次写。
+    }
+    const fields = {}
+    if (detail !== null && typeof detail === 'object' && !Array.isArray(detail)) {
+      for (const [key, value] of Object.entries(detail).slice(0, 12)) {
+        if (!/^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(key)) continue
+        fields[key] = traceField(value)
+      }
+    }
+    const line = JSON.stringify({ at: new Date().toISOString(), session: sessionId, kind, ...fields })
+    writeFileSync(file, `${line}\n`, { encoding: 'utf8', flag: 'a' })
+  } catch (error) {
+    console.warn('[dsh-ask-aside] 写诊断失败：', error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 侧栏对话记录（面板被宿主卸掉也不丢：重新挂载时从宿主回填）           */
+/* ------------------------------------------------------------------ */
+
+const TRANSCRIPT_MAX_PARENTS = 32
+const TRANSCRIPT_MAX_ROWS = 120
+const TRANSCRIPT_MAX_TEXT = 8000
+
+function transcriptFile() {
+  return join(stateDir(), 'dsh-ask-aside-transcript.json')
+}
+
+function isRow(value) {
+  return value !== null && typeof value === 'object' &&
+    (value.role === 'user' || value.role === 'assistant') &&
+    typeof value.text === 'string'
+}
+
+function readTranscript() {
+  try {
+    const parsed = JSON.parse(readFileSync(transcriptFile(), 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const map = {}
+    for (const [parent, value] of Object.entries(parsed)) {
+      if (!isSessionId(parent)) continue
+      if (value === null || typeof value !== 'object' || !Array.isArray(value.rows)) continue
+      const rows = value.rows.filter(isRow).slice(-TRANSCRIPT_MAX_ROWS).map((row) => ({
+        role: row.role,
+        text: row.text.slice(0, TRANSCRIPT_MAX_TEXT)
+      }))
+      if (rows.length === 0) continue
+      map[parent] = { at: typeof value.at === 'number' ? value.at : 0, rows }
+    }
+    return map
+  } catch {
+    return {}
+  }
+}
+
+function writeTranscript(map) {
+  const file = transcriptFile()
+  mkdirSync(dirname(file), { recursive: true })
+  const temp = `${file}.${process.pid}.tmp`
+  writeFileSync(temp, JSON.stringify(map, null, 2), 'utf8')
+  renameSync(temp, file)
+}
+
+/**
+ * 记住某个主会话的侧栏问答。面板被宿主卸载/重挂时，客户端用它把内容原样回填——
+ * 「答案出来一闪就没了」至少不会再丢内容。
+ */
+function rememberTranscript(parentId, rows) {
+  const map = readTranscript()
+  const cleaned = rows.filter(isRow).slice(-TRANSCRIPT_MAX_ROWS).map((row) => ({
+    role: row.role,
+    text: row.text.slice(0, TRANSCRIPT_MAX_TEXT)
+  }))
+  if (cleaned.length === 0) return
+  map[parentId] = { at: Date.now(), rows: cleaned }
+  const kept = Object.entries(map)
+    .sort((left, right) => (right[1].at || 0) - (left[1].at || 0))
+    .slice(0, TRANSCRIPT_MAX_PARENTS)
+  writeTranscript(Object.fromEntries(kept))
 }
 
 /* ------------------------------------------------------------------ */
@@ -250,6 +364,182 @@ function isJsonRequest(req) {
   return typeof type === 'string' && type.split(';')[0].trim().toLowerCase() === 'application/json'
 }
 
+/** 取一个可选服务：宿主没装/还没起时返回 undefined，不抛。 */
+function service(ctx, name) {
+  try {
+    return typeof ctx.get === 'function' ? ctx.get(name) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 旁支护栏：只读 + 停目标 + 不出现在分组里 + 关掉就归档               */
+/* ------------------------------------------------------------------ */
+
+/** 把会话从它所在的工作区分组里摘掉（不改目录、不删日志，只是不再列在这一组里）。 */
+async function detachFromWorkspaces(ctx, sessionId) {
+  const registry = service(ctx, 'workspaceRegistry')
+  if (registry === undefined || typeof registry.list !== 'function') return false
+  let detached = false
+  let workspaces
+  try {
+    workspaces = registry.list()
+  } catch (error) {
+    console.warn('[dsh-ask-aside] 读取工作区列表失败：', error)
+    return false
+  }
+  for (const workspace of workspaces) {
+    try {
+      if (workspace === null || workspace === undefined) continue
+      if (!Array.isArray(workspace.sessionIds) || workspace.sessionIds.indexOf(sessionId) === -1) continue
+      if (typeof workspace.detachSession === 'function') {
+        await workspace.detachSession(sessionId)
+        detached = true
+      }
+    } catch (error) {
+      console.warn('[dsh-ask-aside] 把旁支移出工作区分组失败：', error)
+    }
+  }
+  return detached
+}
+
+/**
+ * 把一个 fork 出来的旁支钉成「只读旁支」。
+ *
+ * 这里不靠提示词，靠宿主自己的三条硬机制：
+ *   1. `permissionPresets` 的 `read-only` 预设 → 往会话写 `sandbox/mode: read-only`
+ *      与 `approval: ask`；执行器（bash/pwsh/fs）在**每次调用时**按会话解析该模式，
+ *      所以写操作会被沙箱直接拒绝，跟模型想不想干无关。
+ *   2. 继承来的 goal 一律 `pause`：goal 的自动续轮由此停掉（fork 时本来就被 disarm，
+ *      这里把持久 phase 也钉死，防止模型自己 `update_goal resume`）。
+ *   3. 从 workspace 分组里摘掉：**不在 harden 里做**。2026-12-05 18:12 那次，
+ *      答完 0.25 秒后把它摘出分组，紧接着面板就在 18:13:31 被一轮销毁波及（见下方 retire），
+ *      按「动了会话所处环境」这条嫌疑，摘分组与答完后的列表抖动都不再自动发生。
+ *      现在只在 retire（关面板销毁）时摘。
+ * 任何一步拿不到就如实回报，调用方据此决定要不要退化成「只看引文」。
+ */
+async function hardenSide(ctx, sessionId) {
+  const result = { live: false, readOnly: false, goal: 'none', detached: false }
+  const sessions = service(ctx, 'sessions')
+  const session = sessions !== undefined && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined
+  if (session === undefined) return result
+  result.live = true
+
+  const presets = service(ctx, 'permissionPresets')
+  if (presets !== undefined && typeof presets.set === 'function' && Array.isArray(presets.names) && presets.names.indexOf('read-only') >= 0) {
+    try {
+      presets.set(session, 'read-only')
+      result.readOnly = true
+    } catch (error) {
+      console.warn('[dsh-ask-aside] 切换只读预设失败，试直接写 sandbox/mode：', error)
+    }
+  }
+  if (!result.readOnly && typeof session.append === 'function') {
+    // 与 permissionPresets 内部同一条写路径：`sandbox/mode` 事件本身就是开关。
+    try {
+      session.append('sandbox/mode', { mode: 'read-only' })
+      result.readOnly = true
+    } catch (error) {
+      console.warn('[dsh-ask-aside] 写 sandbox/mode 失败（旁支可能仍有写权限）：', error)
+    }
+  }
+
+  const agents = service(ctx, 'agents')
+  const goals = service(ctx, 'goals')
+  const agent = agents !== undefined && typeof agents.get === 'function' ? agents.get(sessionId) : undefined
+  if (agent !== undefined && goals !== undefined && typeof goals.get === 'function' && typeof goals.pause === 'function') {
+    try {
+      const goal = goals.get(agent)
+      if (goal === undefined || goal === null) result.goal = 'none'
+      else if (goal.phase === 'active') {
+        goals.pause(agent, { id: goal.id, revision: goal.revision })
+        result.goal = 'paused'
+      } else result.goal = String(goal.phase)
+    } catch (error) {
+      result.goal = 'error'
+      console.warn('[dsh-ask-aside] 暂停旁支继承的目标失败：', error)
+    }
+  }
+
+  return result
+}
+
+/**
+ * 销毁一个旁支：归档（归档集是所有分组界面的唯一可见性来源，且 agent 的
+ * `agent/pre-step` 闸门会读它——归档之后任何唤醒都进不来，等于彻底停摆），
+ * 顺手把映射里指向它的条目一起清掉。
+ */
+async function retireSide(ctx, sessionId) {
+  const result = { archived: false, detached: false, mapCleared: false }
+  result.detached = await detachFromWorkspaces(ctx, sessionId)
+  const registry = service(ctx, 'workspaceRegistry')
+  if (registry !== undefined && typeof registry.archiveSession === 'function') {
+    try {
+      await registry.archiveSession(sessionId, { stopActivity: true })
+      result.archived = true
+    } catch (error) {
+      console.warn('[dsh-ask-aside] 归档旁支失败：', error)
+    }
+  }
+
+  try {
+    const map = readMap()
+    let changed = false
+    for (const [parent, entry] of Object.entries(map)) {
+      if (entry.side === sessionId) {
+        delete map[parent]
+        changed = true
+        continue
+      }
+      if (Array.isArray(entry.retired) && entry.retired.indexOf(sessionId) !== -1) {
+        entry.retired = entry.retired.filter((id) => id !== sessionId)
+        if (entry.retired.length === 0) delete entry.retired
+        changed = true
+      }
+    }
+    if (changed) {
+      writeMap(map)
+      result.mapCleared = true
+    }
+  } catch (error) {
+    console.warn('[dsh-ask-aside] 清理旁支映射失败：', error)
+  }
+  return result
+}
+
+/**
+ * 把最近一次问答落一份 Markdown：面板万一被宿主整块卸掉，至少文字还能捞回来
+ * （2026-12-05/06 连续几次「答案一闪而过」，用户根本没看清）。
+ */
+function rememberAnswer(sessionId, question, answer) {
+  const file = join(stateDir(), 'dsh-ask-aside-last-answer.md')
+  const stamp = new Date().toLocaleString('zh-CN', { hour12: false })
+  const body = [
+    '# 侧栏最近一次问答',
+    '',
+    `- 会话：\`${sessionId}\``,
+    `- 时间：${stamp}`,
+    '',
+    '## 问',
+    '',
+    question === '' ? '（未记录）' : question,
+    '',
+    '## 答',
+    '',
+    answer,
+    ''
+  ].join('\n')
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    const temp = `${file}.${process.pid}.tmp`
+    writeFileSync(temp, body.slice(0, 64 * 1024), 'utf8')
+    renameSync(temp, file)
+  } catch (error) {
+    console.warn('[dsh-ask-aside] 记录最近一次问答失败：', error)
+  }
+}
+
 function send(res, status, body) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -300,6 +590,17 @@ export function apply(ctx) {
           return
         }
 
+        if (url.pathname === `${ROUTE}/transcript` && method === 'GET') {
+          const parent = url.searchParams.get('parent') ?? ''
+          if (!isSessionId(parent)) {
+            send(res, 400, { ok: false, error: 'invalid-session-id' })
+            return
+          }
+          const entry = readTranscript()[parent]
+          send(res, 200, { ok: true, rows: entry === undefined ? [] : entry.rows })
+          return
+        }
+
         if (url.pathname === `${ROUTE}/map` && method === 'POST') {
           if (!isJsonRequest(req)) {
             send(res, 415, { ok: false, error: 'json-required' })
@@ -332,6 +633,67 @@ export function apply(ctx) {
           }
           writeMap(pruneMap(map))
           send(res, 200, { ok: true, entry: map[parent] })
+          return
+        }
+
+        if (url.pathname === `${ROUTE}/side` && method === 'POST') {
+          if (!isJsonRequest(req)) {
+            send(res, 415, { ok: false, error: 'json-required' })
+            return
+          }
+          const raw = await readBody(req)
+          let payload
+          try {
+            payload = JSON.parse(raw === '' ? '{}' : raw)
+          } catch {
+            send(res, 400, { ok: false, error: 'bad-json' })
+            return
+          }
+          const sessionId = payload && payload.sessionId
+          if (!isSessionId(sessionId)) {
+            send(res, 400, { ok: false, error: 'invalid-session-id' })
+            return
+          }
+          if (payload.action === 'harden') {
+            send(res, 200, { ok: true, ...await hardenSide(ctx, sessionId) })
+            return
+          }
+          if (payload.action === 'detach') {
+            // 第一轮答完之后才摘分组：答的过程里让它保持一个普通会话的身份。
+            send(res, 200, { ok: true, detached: await detachFromWorkspaces(ctx, sessionId) })
+            return
+          }
+          if (payload.action === 'retire') {
+            send(res, 200, { ok: true, ...await retireSide(ctx, sessionId) })
+            return
+          }
+          if (payload.action === 'remember') {
+            const answer = typeof payload.answer === 'string' ? payload.answer.slice(0, 32 * 1024) : ''
+            const rows = Array.isArray(payload.rows) ? payload.rows.filter(isRow) : []
+            if (rows.length === 0 && answer.trim() === '') {
+              send(res, 400, { ok: false, error: 'empty-answer' })
+              return
+            }
+            const parent = isSessionId(payload.parentSessionId) ? payload.parentSessionId : sessionId
+            if (rows.length > 0) rememberTranscript(parent, rows)
+            if (answer.trim() !== '') {
+              const question = typeof payload.question === 'string' ? payload.question.slice(0, 4 * 1024) : ''
+              rememberAnswer(sessionId, question, answer)
+            }
+            send(res, 200, { ok: true, rows: rows.length })
+            return
+          }
+          if (payload.action === 'trace') {
+            const kind = typeof payload.kind === 'string' && /^[a-z][a-z0-9:-]{0,47}$/.test(payload.kind) ? payload.kind : ''
+            if (kind === '') {
+              send(res, 400, { ok: false, error: 'invalid-kind' })
+              return
+            }
+            appendTrace(sessionId, kind, payload.detail)
+            send(res, 200, { ok: true })
+            return
+          }
+          send(res, 400, { ok: false, error: 'unknown-action' })
           return
         }
 
