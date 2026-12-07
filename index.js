@@ -28,6 +28,16 @@ export const inject = ['webServer']
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROUTE = '/dsh-ask-aside/api'
 const MAX_BODY = 64 * 1024
+/**
+ * 会话 id 的形状：字母数字开头，其余只许 `-_ . :`（DSH 的 uuid 与 `session-<uuid>` 都满足）。
+ * 这条正则同时是「写进映射文件的字符白名单」——客户端会把 id 拼进 CSS 选择器，
+ * 放过引号/大括号就等于让对方往我们的界面里注入样式。
+ */
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/
+/** 映射表上限：超了按 at 淘汰最旧的，避免跨站请求把文件撑爆。 */
+const MAX_ENTRIES = 512
+/** 一条映射里最多记多少条退休 id。 */
+const MAX_RETIRED = 32
 
 function version() {
   try {
@@ -46,18 +56,22 @@ function mapFile() {
   return join(stateDir(), 'dsh-ask-aside-map.json')
 }
 
+function isSessionId(value) {
+  return typeof value === 'string' && ID_PATTERN.test(value)
+}
+
 function readMap() {
   try {
     const parsed = JSON.parse(readFileSync(mapFile(), 'utf8'))
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const map = {}
     for (const [parent, value] of Object.entries(parsed)) {
-      if (typeof parent !== 'string' || parent === '') continue
+      if (!isSessionId(parent)) continue
       if (value === null || typeof value !== 'object') continue
-      const side = typeof value.side === 'string' ? value.side : ''
+      const side = isSessionId(value.side) ? value.side : ''
       if (side === '') continue
       const retired = Array.isArray(value.retired)
-        ? value.retired.filter((id) => typeof id === 'string' && id !== '')
+        ? value.retired.filter((id) => isSessionId(id)).slice(-MAX_RETIRED)
         : []
       map[parent] = {
         side,
@@ -70,6 +84,16 @@ function readMap() {
   } catch {
     return {}
   }
+}
+
+/** 超出上限时淘汰 at 最小的几条（新写入的 at 最大，不会被自己挤掉）。 */
+function pruneMap(map) {
+  const entries = Object.entries(map)
+  if (entries.length <= MAX_ENTRIES) return map
+  entries.sort((left, right) => (Number(left[1].at) || 0) - (Number(right[1].at) || 0))
+  const kept = {}
+  for (const [parent, value] of entries.slice(entries.length - MAX_ENTRIES)) kept[parent] = value
+  return kept
 }
 
 function writeMap(map) {
@@ -196,10 +220,41 @@ function readBody(req) {
   })
 }
 
+/**
+ * 这些路由没有鉴权（宿主的 handler 路由本身也不带鉴权，见 dsh-host-webserver），
+ * 所以至少挡住「不是本页面发来的请求」：
+ *   - `Sec-Fetch-Site` 只能是 same-origin / none（直接开地址栏时是 none）；
+ *   - 带了 `Origin` 就必须和 `Host` 一致（同源 POST 会带 Origin，跨站简单请求也带，但不同源）。
+ * 浏览器不给这些头（老浏览器 / 非浏览器客户端）时放行——本机进程本来就能直接读文件。
+ */
+function isTrustedRequest(req) {
+  const headers = req.headers || {}
+  const site = headers['sec-fetch-site']
+  if (typeof site === 'string' && site !== '' && site !== 'same-origin' && site !== 'none') return false
+  const origin = headers.origin
+  if (typeof origin === 'string' && origin !== '') {
+    const host = headers.host
+    if (typeof host !== 'string' || host === '') return false
+    try {
+      if (new URL(origin).host !== host) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+/** 写请求只收 JSON：`text/plain` 正是跨站「简单请求」免预检的挡箭牌。 */
+function isJsonRequest(req) {
+  const type = req.headers && req.headers['content-type']
+  return typeof type === 'string' && type.split(';')[0].trim().toLowerCase() === 'application/json'
+}
+
 function send(res, status, body) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store'
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff'
   })
   res.end(JSON.stringify(body))
 }
@@ -215,9 +270,13 @@ export function apply(ctx) {
       try {
         const url = new URL(req.url ?? '/', 'http://dsh.internal')
         const method = (req.method ?? 'GET').toUpperCase()
+        if (!isTrustedRequest(req)) {
+          send(res, 403, { ok: false, error: 'cross-origin-forbidden' })
+          return
+        }
 
         if (url.pathname === `${ROUTE}/status`) {
-          send(res, 200, { ok: true, name, version: pluginVersion, startedAt, route: ROUTE, pluginDir: HERE })
+          send(res, 200, { ok: true, name, version: pluginVersion, startedAt, route: ROUTE })
           return
         }
 
@@ -242,6 +301,10 @@ export function apply(ctx) {
         }
 
         if (url.pathname === `${ROUTE}/map` && method === 'POST') {
+          if (!isJsonRequest(req)) {
+            send(res, 415, { ok: false, error: 'json-required' })
+            return
+          }
           const raw = await readBody(req)
           let payload
           try {
@@ -250,13 +313,13 @@ export function apply(ctx) {
             send(res, 400, { ok: false, error: 'bad-json' })
             return
           }
-          const parent = payload && typeof payload.parent === 'string' ? payload.parent : ''
-          const side = payload && typeof payload.side === 'string' ? payload.side : ''
-          if (parent === '' || side === '') {
-            send(res, 400, { ok: false, error: 'parent-and-side-required' })
+          const parent = payload && payload.parent
+          const side = payload && payload.side
+          if (!isSessionId(parent) || !isSessionId(side)) {
+            send(res, 400, { ok: false, error: 'invalid-session-id' })
             return
           }
-          const map = readMap()
+          const map = pruneMap(readMap())
           const previous = map[parent]
           const retired = new Set(previous && Array.isArray(previous.retired) ? previous.retired : [])
           if (previous && previous.side !== side) retired.add(previous.side)
@@ -265,16 +328,21 @@ export function apply(ctx) {
             side,
             strategy: payload.strategy === 'quote' ? 'quote' : 'inherit',
             at: Date.now(),
-            ...(retired.size > 0 ? { retired: Array.from(retired) } : {})
+            ...(retired.size > 0 ? { retired: Array.from(retired).slice(-MAX_RETIRED) } : {})
           }
-          writeMap(map)
+          writeMap(pruneMap(map))
           send(res, 200, { ok: true, entry: map[parent] })
           return
         }
 
         send(res, 404, { ok: false, error: 'not-found' })
       } catch (error) {
-        send(res, 500, { ok: false, error: String(error && error.message ? error.message : error) })
+        const message = String(error && error.message ? error.message : error)
+        if (message === 'body-too-large') {
+          send(res, 413, { ok: false, error: 'body-too-large' })
+          return
+        }
+        send(res, 500, { ok: false, error: message })
       }
     }
   }), 'dsh-ask-aside: /dsh-ask-aside/api/{status,map}')
